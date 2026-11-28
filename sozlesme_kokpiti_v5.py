@@ -376,21 +376,60 @@ def emtia_karti(col, baslik, key):
 # --- ALTIN GEÇMİŞİ EVDS MOTORU ---
 @st.cache_data(ttl=600)
 def get_evds_gold_history(api_key, d_start):
-    price = 0.0
-    if not api_key: return price
+    if not api_key:
+        return None, None
     try:
         evds = evdsAPI(api_key)
-        s_date_str = (d_start - timedelta(days=7)).strftime("%d-%m-%Y")
-        e_date_str = d_start.strftime("%d-%m-%Y")
-        series = ["TP.MK.KUL.YTL"]
-        df = evds.get_data(series, startdate=s_date_str, enddate=e_date_str)
-        if df is not None and not df.empty:
-             col = [c for c in df.columns if "TP" in c][0]
-             df[col] = pd.to_numeric(df[col], errors='coerce')
-             df.dropna(subset=[col], inplace=True)
-             if not df.empty: price = float(df.iloc[-1][col])
-    except: pass
-    return price
+        d_from = d_start - timedelta(days=30)
+        series = "TP.MK.KUL.YTL"
+        df = evds.get_data([series], startdate=d_from.strftime("%d-%m-%Y"), enddate=d_start.strftime("%d-%m-%Y"))
+        if df is None or df.empty:
+            return None, None
+        date_col = next((c for c in df.columns if c.upper() in ("TARIH", "DATE")), None)
+        price_col = next((c for c in df.columns if c.replace("_", ".") == series), None)
+        if date_col is None or price_col is None:
+            return None, None
+
+        raw_dates = df[date_col].astype(str).str.strip()
+        dates = pd.to_datetime(raw_dates, format="ISO8601", errors="coerce")
+        dates = dates.fillna(pd.to_datetime(raw_dates, format="mixed", dayfirst=True, errors="coerce"))
+        prices = df[price_col].astype(str).str.strip().str.replace(" ", "", regex=False)
+        turkish = prices.str.contains(",", regex=False)
+        prices.loc[turkish] = prices.loc[turkish].str.replace(".", "", regex=False).str.replace(",", ".", regex=False)
+        history = pd.DataFrame({"date": dates, "price": pd.to_numeric(prices, errors="coerce")})
+        history = history[
+            history["date"].between(pd.Timestamp(d_from), pd.Timestamp(d_start))
+            & history["price"].gt(0) & np.isfinite(history["price"])
+        ].sort_values("date")
+        if not history.empty:
+            last = history.iloc[-1]
+            return float(last["price"]), last["date"].date()
+    except Exception:
+        pass
+    return None, None
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def get_gold_history_yahoo(d_start):
+    # Her iki kapanışı aynı işlem gününden al. Yahoo bitiş tarihini hariç tutar.
+    d_from = d_start - timedelta(days=30)
+    d_until = d_start + timedelta(days=1)
+    closes = {}
+    for symbol in ("GC=F", "TRY=X"):
+        try:
+            history = yf.Ticker(symbol).history(start=d_from, end=d_until, auto_adjust=False, timeout=5)
+            values = pd.to_numeric(history["Close"], errors="coerce").copy()
+            values.index = values.index.date
+            closes[symbol] = values[
+                (values.index >= d_from) & (values.index <= d_start) & values.gt(0) & np.isfinite(values)
+            ].groupby(level=0).last()
+        except Exception:
+            return None, None
+    aligned = pd.concat(closes, axis=1).dropna().sort_index()
+    if aligned.empty:
+        return None, None
+    last = aligned.iloc[-1]
+    return float(last["GC=F"] * last["TRY=X"] / 31.1035), aligned.index[-1]
 
 # --- 2. ÜFE: EVDS API ÜZERİNDEN ---
 @st.cache_data(ttl=3600)
@@ -620,69 +659,99 @@ def guncel_akaryakit_cek():
     return fiyatlar
 
 # --- GOOGLE SHEET TABANLI KUSURSUZ TÜFE VE H-ÜFE MOTORU ---
-@st.cache_data(ttl=0)
-def get_sheets_tufe_data(sheet_url, start_date, end_date):
-    res = {"TUFE": 0.0, "UFE": 0.0, "HUFE": 0.0, "Status": False, "Msg": "Veri Yok"}
-    if not sheet_url: return res
+@st.cache_data(ttl=900, show_spinner=False)
+def get_tcmb_tufe_monthly():
+    url = (
+        "https://www.tcmb.gov.tr/wps/wcm/connect/tr/tcmb%2Btr/"
+        "main%2Bmenu/istatistikler/enflasyon%2Bverileri"
+    )
     try:
-        csv_url = sheet_url.split("/edit")[0] + "/export?format=csv" if "edit" in sheet_url else sheet_url
-            
-        df_raw = pd.read_csv(csv_url)
-        if df_raw.empty:
-            res["Msg"] = "Sheet verisi boş."
-            return res
-            
-        df_raw.columns = df_raw.columns.str.strip()
-        df_raw = df_raw.dropna(how='all')
-        
-        tarih_col = df_raw.columns[0]
-        tufe_col = df_raw.columns[1]
+        response = requests.get(url, timeout=8)
+        response.raise_for_status()
+        soup = BeautifulSoup(response.content, "html.parser")
+        rates = {}
+        for row in soup.find_all("tr"):
+            cells = row.find_all("td", recursive=False)
+            if len(cells) < 3:
+                continue
+            month_year = re.fullmatch(r"(0?[1-9]|1[0-2])\s*[-./]\s*(\d{4})", cells[0].get_text(strip=True))
+            if not month_year:
+                continue
+            month, year = month_year.groups()
+            raw_rate = cells[2].get_text(strip=True).replace("%", "").replace(",", ".").replace("−", "-")
+            value = pd.to_numeric(raw_rate, errors="coerce")
+            if np.isfinite(value) and value > -100:
+                rates[pd.Period(year=int(year), month=int(month), freq="M")] = float(value)
+        return rates
+    except (requests.RequestException, ValueError):
+        return {}
 
-        df_clean = pd.DataFrame()
-        df_clean['Tarih_Dt'] = pd.to_datetime(df_raw[tarih_col], errors='coerce')
-        
-        cleaned_vals = (
-            df_raw[tufe_col]
-            .astype(str)
-            .str.strip()
-            .str.replace("\u00A0", "", regex=False)
-            .str.replace("%", "", regex=False)
-            .str.replace(',', '.', regex=False)
-        )
-        df_clean['TUFE_COL'] = pd.to_numeric(cleaned_vals, errors='coerce')
-        df_clean = df_clean.dropna(subset=['Tarih_Dt', 'TUFE_COL']).sort_values('Tarih_Dt')
 
-        if df_clean.empty:
-            res["Msg"] = "Tarih veya TÜFE değerleri sayısal formata çevrilemedi."
-            return res
+@st.cache_data(ttl=300)
+def get_sheets_tufe_data(sheet_url, start_date, end_date):
+    res = {"TUFE": None, "UFE": 0.0, "HUFE": 0.0, "Status": False, "Msg": "TÜFE verisi yok."}
+    p_start = pd.Period(start_date, freq="M")
+    p_end = pd.Period(end_date, freq="M")
+    today = date.today()
+    current = pd.Period(today, freq="M")
+    if start_date > end_date or p_end > current:
+        res["Msg"] = "TÜFE için geçerli bir dönem seçin."
+        return res
 
-        df_clean['Period'] = df_clean['Tarih_Dt'].dt.to_period('M')
+    sheet_rows = pd.Series(dtype=float)
+    if sheet_url:
+        try:
+            csv_url = sheet_url.split("/edit")[0] + "/export?format=csv" if "/edit" in sheet_url else sheet_url
+            response = requests.get(csv_url, timeout=8)
+            response.raise_for_status()
+            source = pd.read_csv(io.BytesIO(response.content))
+            raw_dates = source.iloc[:, 0].astype(str).str.strip()
+            dates = pd.to_datetime(raw_dates, format="ISO8601", errors="coerce")
+            dates = dates.fillna(pd.to_datetime(raw_dates, format="mixed", dayfirst=True, errors="coerce"))
+            raw_index = source.iloc[:, 1].astype(str).str.strip().str.replace("\u00a0", "", regex=False)
+            # Bu tablo endeks seviyesini içerir. Yüzde işaretli hücreler endeks olarak kullanılamaz.
+            values = pd.to_numeric(raw_index.str.replace(",", ".", regex=False), errors="coerce")
+            rows = pd.DataFrame({"Tarih": dates, "Endeks": values})
+            rows = rows[rows["Tarih"].notna() & rows["Endeks"].gt(0) & np.isfinite(rows["Endeks"])]
+            rows = rows.sort_values("Tarih").assign(Donem=lambda table: table["Tarih"].dt.to_period("M"))
+            sheet_rows = rows.drop_duplicates("Donem", keep="last").set_index("Donem")["Endeks"]
+        except (requests.RequestException, ValueError, IndexError):
+            pass
 
-        p_start = pd.Period(start_date, freq='M')
-        p_end = pd.Period(end_date, freq='M')
+    def sheet_result(p_used_end):
+        first, last = float(sheet_rows[p_start]), float(sheet_rows[p_used_end])
+        return {
+            **res, "TUFE": round((last / first - 1) * 100, 2), "Status": True,
+            "Msg": f"Sheet Enflasyon Dönemi: {p_start} ({first}) ➡️ {p_used_end} ({last})",
+        }
 
-        matches_s = df_clean[df_clean['Period'] <= p_start]
-        start_row = matches_s.iloc[-1] if not matches_s.empty else df_clean.iloc[0]
+    if p_start in sheet_rows and p_end in sheet_rows:
+        return sheet_result(p_end)
 
-        matches_e = df_clean[df_clean['Period'] <= p_end]
-        latest_row = matches_e.iloc[-1] if not matches_e.empty else df_clean.iloc[-1]
-
-        v_start = float(start_row["TUFE_COL"])
-        v_end = float(latest_row["TUFE_COL"])
-
-        tufe_diff = round(((v_end / v_start) - 1) * 100, 2)
-        
-        if v_start > 0 and v_end > 0:
+    # Açık ayın verisi yayımlanana kadar en son açıklanan referans ayını kullan.
+    # Ayın ilk haftasında önceki ayın bülteni henüz yayımlanmamış olabilir.
+    earliest_end = p_end
+    if p_end == current:
+        earliest_end = p_end - (2 if today.day <= 7 else 1)
+    official = get_tcmb_tufe_monthly()
+    official_end = max((period for period in official if earliest_end <= period <= p_end), default=None)
+    covers_period = official_end is not None and (official_end > p_start or official_end == p_start == p_end)
+    if covers_period and p_start in official:
+        months = pd.period_range(p_start + 1, official_end, freq="M")
+        if all(month in official for month in months):
+            factor = np.prod([1 + official[month] / 100 for month in months])
             res.update({
-                "TUFE": tufe_diff,
-                "Status": True,
-                "Msg": f"Sheet Enflasyon Dönemi: {start_row['Period']} ({v_start}) ➡️ {latest_row['Period']} ({v_end})"
+                "TUFE": round(float(factor - 1) * 100, 2), "Status": True,
+                "Msg": f"TCMB TÜFE dönemi: {p_start} ➡️ {official_end} (aylık oranların bileşik değişimi)",
             })
-        else:
-            res["Msg"] = f"Değerler sıfır: v_start={v_start}, v_end={v_end}"
-    except Exception as e:
-        res["Msg"] = f"Sheet Okuma Hatası: {str(e)}"
+            return res
+
+    if p_end == current and p_start in sheet_rows and p_end - 1 in sheet_rows and p_start < p_end - 1:
+        return sheet_result(p_end - 1)
+
+    res["Msg"] = f"TÜFE: {p_start} – {p_end} için yeterli dönem verisi yok. Gerekirse TÜFE oranını manuel girin."
     return res
+
 
 @st.cache_data(ttl=600)
 def get_evds_fuel_history(api_key, d_start):
@@ -961,13 +1030,17 @@ def piyasa_verisi_al_tekli(d_start, d_end, doviz_data, evds_gold_start, evds_key
         usd_s = data_dict.get("USDTRY", {}).get("son", 0)
         if ons_s > 0 and usd_s > 0: gold_son = (ons_s / 31.1035) * usd_s
 
-    gold_ilk = evds_gold_start
-    if gold_ilk <= 0:
-        ons_i = data_dict.get("ONS_ALTIN", {}).get("ilk", 0)
-        usd_i = data_dict.get("USDTRY", {}).get("ilk", 0)
-        if ons_i > 0 and usd_i > 0: gold_ilk = (ons_i / 31.1035) * usd_i
+    gold_ilk, gold_tarih = evds_gold_start
+    gold_kaynak = "TCMB EVDS"
+    if gold_ilk is None:
+        gold_ilk, gold_tarih = get_gold_history_yahoo(d_start)
+        gold_kaynak = "Yahoo Finance · vadeli ons altın × USD/TL, tahmini"
 
-    data_dict["GRAM_ALTIN_TL"] = {"ilk": gold_ilk, "son": gold_son, "degisim": ((gold_son - gold_ilk) / gold_ilk * 100) if gold_ilk > 0 else 0.0}
+    gold_degisim = ((gold_son / gold_ilk) - 1) * 100 if gold_ilk and gold_son > 0 else None
+    data_dict["GRAM_ALTIN_TL"] = {
+        "ilk": gold_ilk, "son": gold_son, "degisim": gold_degisim,
+        "ilk_tarih": gold_tarih, "ilk_kaynak": gold_kaynak,
+    }
 
     if fred_key and data_dict.get("ABD_TAHVIL", {}).get("son", 0) == 0:
         try:
@@ -1020,13 +1093,20 @@ with st.container(border=True):
         w_key = f"{key}_{d_key}"
         with col:
             st.markdown(f"<div class='kutu'><div style='display:flex; align-items:center; margin-bottom:5px;'><span style='font-size:20px; margin-right:8px;'>{ikon}</span><b>{baslik}</b></div>", unsafe_allow_html=True)
-            if son == 0: deg = st.number_input(f"{baslik} %", value=0.0, step=0.1, key=w_key)
+            if key == "GRAM_ALTIN_TL" and val["degisim"] is None:
+                st.caption("Geçmiş gram altın fiyatı bulunamadı." if ilk <= 0 else "Güncel gram altın fiyatı bulunamadı.")
+                if son > 0:
+                    st.write(f"Güncel: {tr_fmt(son)} TL")
+                deg = st.number_input(f"{baslik} % (manuel)", value=None, step=0.1, key=w_key)
+            elif son == 0: deg = st.number_input(f"{baslik} %", value=0.0, step=0.1, key=w_key)
             else:
                 renk = "pozitif" if deg >= 0 else "negatif"
                 st.markdown(f"<div style='font-size:12px; color:#666 !important;'>Eski: {tr_fmt(ilk)}</div>", unsafe_allow_html=True)
                 ek_bilgi = " (Canlı)" if ("GRAM" in key or "USD" in key or "EUR" in key or "BRENT" in key) and (doviz_com_data.get("USD",0) > 0 or doviz_com_data.get("BRENT_PETROL",0) > 0 or doviz_com_data.get("ALTIN",0) > 0) else ""
                 st.markdown(f"<div style='display:flex; justify-content:space-between; align-items:baseline;'><span class='big-metric'>{tr_fmt(son)}</span><span class='{renk}'>%{deg:+.2f}</span></div>", unsafe_allow_html=True)
                 if ek_bilgi: st.markdown(f"<div style='font-size:10px; color:#27AE60; text-align:right;'>{ek_bilgi}</div>", unsafe_allow_html=True)
+                if key == "GRAM_ALTIN_TL":
+                    st.caption(f"Geçmiş: {val['ilk_tarih']:%d.%m.%Y} · {val['ilk_kaynak']}")
             st.markdown("</div>", unsafe_allow_html=True)
         return deg
 
@@ -1328,20 +1408,17 @@ with st.container(border=True):
             debug_sheet.error(f"Hesaplama Hatası: {str(e)}")
             val_hufe_final = 0.0
 
-    val_tufe = safe_float(tcmb["TUFE"])
+    val_tufe = tcmb["TUFE"] if tcmb["Status"] else None
     val_ufe = safe_float(tcmb["UFE"])
-    val_mix = round((val_tufe + val_ufe) / 2, 2)
     
     val_iscilik, asgari_eski, asgari_yeni = get_asgari_ucret_degisim(start_date, end_date)
     iscilik_notu = f"{tr_fmt(asgari_eski)} ➡️ {tr_fmt(asgari_yeni)} TL"
 
-    if f"t_{d_key}" not in st.session_state:
-        st.session_state[f"t_{d_key}"] = val_tufe
-
     ec1, ec2, ec_mix, ec3, ec4, ec5 = st.columns(6)
-    tufe = ec1.number_input("TÜFE %", value=val_tufe, key=f"t_{d_key}")
+    tufe = ec1.number_input("TÜFE %", value=val_tufe, step=0.01, key=f"t_{d_key}")
     ufe = ec2.number_input("ÜFE %", value=val_ufe, key=f"u_{d_key}")
-    ort_mix_giris = ec_mix.number_input("Ort(TÜFE+ÜFE)", value=val_mix, key=f"mix_{d_key}")
+    val_mix = round((tufe + ufe) / 2, 2) if tufe is not None else None
+    ort_mix_giris = ec_mix.number_input("Ort(TÜFE+ÜFE)", value=val_mix, step=0.01, key=f"mix_{d_key}_{tufe}_{ufe}")
     
     h_ufe = ec3.number_input("H-ÜFE %", value=val_hufe_final, key=f"h_{d_key}_{selected_sector}", help=f"Seçilen Sektör: {selected_sector}")
     iscilik = ec4.number_input("İşçilik %", value=val_iscilik, key=f"i_{d_key}", help=f"Otomatik Hesaplanan Asgari Ücret:\n{iscilik_notu}")
@@ -1450,6 +1527,17 @@ with st.container(border=True):
     else:
         st.error(f"⚠️ HATA: Toplam %100'ü geçti! (Mevcut: %{toplam:.2f} -> Fazlalık: %{abs(kalan):.2f})")
     
+    eksik_kalemler = []
+    if w_tufe > 0 and tufe is None:
+        eksik_kalemler.append("TÜFE")
+    if w_mix_oran > 0 and ort_mix_giris is None:
+        eksik_kalemler.append("TÜFE+ÜFE ortalaması")
+    if w_altin > 0 and d_gram is None:
+        eksik_kalemler.append("Gram altın")
+    if eksik_kalemler:
+        st.warning(f"Aktif sepet kalemlerinde veri eksik: {', '.join(eksik_kalemler)}. Hesap için oranları manuel girin.")
+        st.stop()
+
     etkiler = [
         ("TÜFE+ÜFE Ort.", safe_float(ort_mix_giris), safe_float(w_mix_oran)), 
         ("TÜFE", safe_float(tufe), safe_float(w_tufe)), 
@@ -2015,7 +2103,8 @@ with st.container(border=True):
                 with st.spinner("Jarvis (Gemini 2.5 Flash) verileri işliyor..."):
                     try:
                         genai.configure(api_key=GEMINI_API_KEY)
-                        model_name = "gemini-2.5-flash" 
+                        model_name = "gemini-2.5-flash"
+                        tufe_yorumu = f"%{tufe:.2f}" if tufe is not None else "Veri yok"
                         
                         prompt = f"""
                         Sen TAV Havalimanları Holding standartlarında çalışan kıdemli bir Satın Alma Yöneticisi ve Finansal Danışmansın (Jarvis).
@@ -2033,7 +2122,7 @@ with st.container(border=True):
                         PİYASA DEĞİŞİMLERİ:
                         - Dolar (USD): %{piyasa['USDTRY']['degisim']:.2f}
                         - Euro (EUR): %{piyasa['EURTRY']['degisim']:.2f}
-                        - Enflasyon (TÜFE): %{val_tufe:.2f}
+                        - Enflasyon (TÜFE): {tufe_yorumu}
                         - Avrupa Enf. (HICP): %{euro_enf_val:.2f}
                         - ABD CPI Enf.: %{abd_cpi_val:.2f}
                         - İşçilik: %{iscilik:.2f}
